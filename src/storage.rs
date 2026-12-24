@@ -1,9 +1,11 @@
 //! Bookmarks, history and the saved session, stored as small JSON files.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::import::{ImportedBookmark, ImportedVisit};
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -94,14 +96,35 @@ impl Bookmarks {
         self.dirty = true;
     }
 
-    /// For a re-import: a bookmark still loose on the bar moves into the folder it has in the
-    /// source browser (earlier versions imported everything flat onto the bar).
-    pub fn file_if_loose(&mut self, url: &str, folder: &str) {
-        let folder = normalize_folder(folder);
-        if let Some(b) = self.items.iter_mut().find(|b| b.url == url && b.folder.is_empty() && !folder.is_empty()) {
-            b.folder = folder;
-            self.dirty = true;
+    /// Adds another browser's bookmarks and returns how many were new. One we already have stays
+    /// as it is, except that a loose one moves into the folder it has in the source browser
+    /// (earlier versions imported everything flat onto the bar).
+    pub fn import(&mut self, bookmarks: Vec<ImportedBookmark>) -> usize {
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for (i, b) in self.items.iter().enumerate() {
+            let first = *at.entry(b.url.clone()).or_insert(i);
+            if b.folder.is_empty() && !self.items[first].folder.is_empty() {
+                at.insert(b.url.clone(), i);
+            }
         }
+        let mut added = 0;
+        for b in bookmarks {
+            match at.get(&b.url) {
+                Some(&i) => {
+                    let folder = normalize_folder(&b.folder);
+                    if self.items[i].folder.is_empty() && !folder.is_empty() {
+                        self.items[i].folder = folder;
+                        self.dirty = true;
+                    }
+                }
+                None => {
+                    at.insert(b.url.clone(), self.items.len());
+                    self.add(&b.url, &b.title, &b.folder);
+                    added += 1;
+                }
+            }
+        }
+        added
     }
 
     /// Edits a bookmark in place. An empty title falls back to the URL.
@@ -234,6 +257,32 @@ impl History {
             entry.title = title.to_string();
         }
         self.items.insert(0, entry);
+        self.items.truncate(self.cap);
+        self.dirty = true;
+    }
+
+    /// Adds what another browser visited. Those visits are older than some of ours and newer than
+    /// others, so the list is put back in order before the cap drops the oldest.
+    pub fn import(&mut self, visits: Vec<ImportedVisit>, now: u64) {
+        let mut at: HashMap<String, usize> = self.items.iter().enumerate().map(|(i, e)| (e.url.clone(), i)).collect();
+        for v in visits.into_iter().filter(|v| is_recordable(&v.url)) {
+            let last_visit = if v.last_visit > 0 { v.last_visit } else { now };
+            match at.get(&v.url) {
+                Some(&i) => {
+                    let e = &mut self.items[i];
+                    e.visits = e.visits.saturating_add(1);
+                    if !v.title.is_empty() && (e.title.is_empty() || last_visit > e.last_visit) {
+                        e.title = v.title;
+                    }
+                    e.last_visit = e.last_visit.max(last_visit);
+                }
+                None => {
+                    at.insert(v.url.clone(), self.items.len());
+                    self.items.push(HistoryEntry { url: v.url, title: v.title, last_visit, visits: 1 });
+                }
+            }
+        }
+        self.items.sort_by_key(|e| std::cmp::Reverse(e.last_visit));
         self.items.truncate(self.cap);
         self.dirty = true;
     }
@@ -512,10 +561,11 @@ mod tests {
         assert_eq!(b.folder_entries("工作"), vec![Bookmark(1), Folder("工作/專案".into(), "專案".into()), Bookmark(4)]);
 
         // Re-importing files a loose bar bookmark into its source folder, and leaves filed ones alone.
-        b.file_if_loose("https://a.com", "其他書籤");
-        b.file_if_loose("https://w1.com", "其他書籤");
+        let from = |url: &str| ImportedBookmark { title: "T".into(), url: url.into(), folder: "其他書籤".into() };
+        assert_eq!(b.import(vec![from("https://a.com"), from("https://w1.com"), from("https://new.com"), from("https://new.com")]), 1);
         assert_eq!(b.items()[0].folder, "其他書籤");
         assert_eq!(b.items()[1].folder, "工作");
+        assert_eq!(b.items().len(), 7, "a page the source has twice comes in once");
     }
 
     fn titles(b: &Bookmarks) -> Vec<&str> {
@@ -579,6 +629,25 @@ mod tests {
         h.save_if_dirty();
         let h2 = History::load(&dir.join("h.json"));
         assert_eq!(h2.items(), h.items());
+    }
+
+    /// fb20261224a: importing a long history kept its oldest pages and dropped the recent ones,
+    /// with everything the user had visited in LiteBrowser.
+    #[test]
+    fn regression_fb20261224a_import_keeps_the_most_recent_history() {
+        let mut h = History { items: Vec::new(), path: PathBuf::new(), dirty: false, cap: 100 };
+        h.record("https://mine.example/", "Mine", 5_000);
+        h.record("https://both.example/", "New title", 5_001);
+        // Readers hand visits over most recent first.
+        let mut visits: Vec<ImportedVisit> = (0..400)
+            .map(|i| ImportedVisit { url: format!("https://old{i}.example/"), title: String::new(), visits: 3, last_visit: 4_000 - i })
+            .collect();
+        visits.push(ImportedVisit { url: "https://both.example/".into(), title: "Old title".into(), visits: 9, last_visit: 10 });
+        h.import(visits, 6_000);
+        let urls: Vec<&str> = h.items().iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(urls.len(), 100);
+        assert_eq!(urls[..4], ["https://both.example/", "https://mine.example/", "https://old0.example/", "https://old1.example/"]);
+        assert_eq!((h.items()[0].title.as_str(), h.items()[0].last_visit), ("New title", 5_001));
     }
 
     #[test]

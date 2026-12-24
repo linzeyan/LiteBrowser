@@ -16,6 +16,7 @@ pub mod firefox;
 pub mod login_db;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Decrypts a Windows DPAPI blob for the current user (used only for LiteBrowser's own key).
@@ -101,20 +102,54 @@ pub fn origin_of(url: &str) -> Option<String> {
 pub struct ImportData {
     pub bookmarks: Vec<ImportedBookmark>,
     pub history: Vec<ImportedVisit>,
-    /// Site icons as (page URL, image bytes), the size closest to 32 px first.
-    pub icons: Vec<(String, Vec<u8>)>,
     pub errors: Vec<String>,
 }
 
+/// Where a browser keeps its site icons.
+struct IconDb {
+    file: &'static str,
+    /// Lists (page URL, icon id), the size closest to 32 px first.
+    pages: &'static str,
+    /// Gives the image bytes of icon ?1.
+    image: &'static str,
+}
+
+/// Offers `take` the profile's icons for `hosts`, best size first, until it accepts one for each.
 /// Icons are cosmetic: a missing or unreadable icon database must not turn the import into an
 /// error, so failures just yield no icons.
-fn read_icons(src: &Path, scratch: &Path, name: &str, sql: &str) -> Vec<(String, Vec<u8>)> {
-    let Ok(db) = copy_db(src, scratch, name) else { return Vec::new() };
-    let Ok(conn) = open_db(&db) else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
-    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+pub fn read_icons(profile: &Profile, scratch: &Path, hosts: HashSet<String>, take: impl FnMut(&str, &[u8]) -> bool) {
+    let source = match profile.kind {
+        BrowserKind::Firefox => &firefox::ICONS,
+        _ => &chromium::ICONS,
+    };
+    let _ = offer_icons(source, &profile.dir, scratch, hosts, take);
+}
+
+fn offer_icons(
+    source: &IconDb,
+    dir: &Path,
+    scratch: &Path,
+    mut hosts: HashSet<String>,
+    mut take: impl FnMut(&str, &[u8]) -> bool,
+) -> Result<(), String> {
+    let conn = open_db(&copy_db(&dir.join(source.file), scratch, "icons.sqlite")?)?;
+    let sql = |e: rusqlite::Error| e.to_string();
+    let mut pages = conn.prepare(source.pages).map_err(sql)?;
+    let mut image = conn.prepare(source.image).map_err(sql)?;
+    // One icon serves many pages; what could not be used once is not read again.
+    let mut refused: HashSet<i64> = HashSet::new();
+    let mut rows = pages.query([]).map_err(sql)?;
+    while let (false, Some(row)) = (hosts.is_empty(), rows.next().map_err(sql)?) {
+        let (Ok(url), Ok(id)) = (row.get::<_, String>(0), row.get::<_, i64>(1)) else { continue };
+        let Some(host) = crate::url_input::host_of(&url).filter(|h| hosts.contains(h) && !refused.contains(&id)) else { continue };
+        let taken = image.query_row([id], |r| Ok(r.get_ref(0)?.as_blob().is_ok_and(|bytes| take(&url, bytes)))).unwrap_or(false);
+        if taken {
+            hosts.remove(&host);
+        } else {
+            refused.insert(id);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -217,6 +252,32 @@ mod tests {
         assert_eq!(origin_of("nope"), None);
         let login = ImportedLogin { origin: "https://a.com/login".into(), username: "u".into(), password: "p".into() };
         assert_eq!(login.realm(), "https://a.com/");
+    }
+
+    #[test]
+    fn icons_come_one_per_wanted_host_best_usable_first() {
+        let dir = test_dir("icons");
+        let conn = rusqlite::Connection::open(dir.join("Favicons")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE icon_mapping(page_url TEXT, icon_id INT);
+             CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY, icon_id INT, image_data BLOB, width INT);
+             INSERT INTO favicon_bitmaps VALUES (1, 1, x'16', 16), (2, 1, x'32', 32), (3, 2, x'BAD0', 32), (4, 2, x'64', 64), (5, 3, NULL, 32);
+             INSERT INTO icon_mapping VALUES
+                 ('https://a.example/1', 1), ('https://a.example/2', 1), ('https://b.example/1', 2), ('https://b.example/2', 2),
+                 ('https://c.example/', 3), ('https://unwanted.example/', 1);",
+        )
+        .unwrap();
+        drop(conn);
+        let profile = Profile { kind: BrowserKind::Edge, name: String::new(), dir: dir.clone() };
+        let hosts: HashSet<String> = ["a.example", "b.example", "c.example"].map(String::from).into();
+        let mut offered = Vec::new();
+        read_icons(&profile, &dir.join("scratch"), hosts, |url, bytes| {
+            offered.push((crate::url_input::host_of(url).unwrap(), bytes.to_vec()));
+            bytes != [0xBA, 0xD0]
+        });
+        offered.sort();
+        let want = [("a.example", vec![0x32]), ("b.example", vec![0x64]), ("b.example", vec![0xBA, 0xD0])];
+        assert_eq!(offered, want.map(|(host, bytes)| (host.to_string(), bytes)));
     }
 
     #[test]

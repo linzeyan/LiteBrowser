@@ -1,7 +1,8 @@
 //! Site icons: decode the PNG that WebView2 hands us, cache it per host in memory and on disk,
 //! and expose it as a `slint::Image` for the tab strip, bookmarks and history.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use resvg::tiny_skia::{FilterQuality, IntSize, Pixmap, PixmapPaint, Transform};
@@ -12,15 +13,14 @@ use crate::url_input;
 
 pub struct FaviconCache {
     dir: PathBuf,
-    by_host: HashMap<String, Image>,
-    /// Hosts we already tried and failed, so we don't retry decoding every frame.
-    missing: HashMap<String, ()>,
+    /// `None` for hosts we already tried and failed, so we don't retry decoding every frame.
+    by_host: RefCell<HashMap<String, Option<Image>>>,
 }
 
 impl FaviconCache {
     pub fn new(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        Self { dir, by_host: HashMap::new(), missing: HashMap::new() }
+        Self { dir, by_host: RefCell::default() }
     }
 
     fn file(&self, host: &str) -> PathBuf {
@@ -34,47 +34,26 @@ impl FaviconCache {
     }
 
     /// The icon for a URL's host, loading from disk on first use. `None` until one is known.
-    pub fn get(&mut self, url: &str) -> Option<Image> {
+    pub fn get(&self, url: &str) -> Option<Image> {
         let host = url_input::host_of(url)?;
-        if let Some(img) = self.by_host.get(&host) {
-            return Some(img.clone());
-        }
-        if self.missing.contains_key(&host) {
-            return None;
-        }
-        match std::fs::read(self.file(&host)).ok().and_then(|bytes| decode_png(&bytes)) {
-            Some(img) => {
-                self.by_host.insert(host, img.clone());
-                Some(img)
-            }
-            None => {
-                self.missing.insert(host, ());
-                None
-            }
-        }
+        let file = self.file(&host);
+        let load = || std::fs::read(file).ok().and_then(|bytes| decode_png(&bytes));
+        self.by_host.borrow_mut().entry(host).or_insert_with(load).clone()
     }
 
     /// Stores a freshly fetched PNG for `url`'s host. Returns the decoded image on success.
-    pub fn store(&mut self, url: &str, png_bytes: &[u8]) -> Option<Image> {
+    pub fn store(&self, url: &str, png_bytes: &[u8]) -> Option<Image> {
         let host = url_input::host_of(url)?;
         let img = decode_png(png_bytes)?;
         let _ = crate::paths::write_atomic(&self.file(&host), png_bytes);
-        self.missing.remove(&host);
-        self.by_host.insert(host, img.clone());
+        self.by_host.borrow_mut().insert(host, Some(img.clone()));
         Some(img)
     }
 
-    /// Takes icons imported from another browser, best size first: the first one per host that
-    /// decodes wins. Only for `hosts`, and never over an icon we already have, which is fresher.
-    pub fn import(&mut self, icons: &[(String, Vec<u8>)], hosts: &HashSet<String>) -> usize {
-        let mut added = 0;
-        for (url, bytes) in icons {
-            let Some(host) = url_input::host_of(url) else { continue };
-            if hosts.contains(&host) && self.get(url).is_none() && self.store(url, bytes).is_some() {
-                added += 1;
-            }
-        }
-        added
+    /// Takes an icon imported from another browser, but never over one we already have, which is
+    /// fresher. Returns whether the host has an icon now.
+    pub fn import(&self, url: &str, bytes: &[u8]) -> bool {
+        self.get(url).is_some() || self.store(url, bytes).is_some()
     }
 }
 
@@ -145,25 +124,18 @@ mod tests {
     }
 
     #[test]
-    fn import_takes_the_best_drawable_icon_per_bookmarked_host() {
+    fn import_takes_what_it_can_draw_and_keeps_our_own_icons() {
         let dir = std::env::temp_dir().join(format!("litebrowser-favicon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut cache = FaviconCache::new(dir.clone());
+        let cache = FaviconCache::new(dir.clone());
         cache.store("https://visited.example/", &png(8));
-        let hosts: HashSet<String> = ["a.example", "visited.example"].map(String::from).into();
-        let icons = vec![
-            // Firefox keeps SVG icons too; we cannot draw them, so the next one must be used.
-            ("https://a.example/page".to_string(), b"<svg/>".to_vec()),
-            ("https://a.example/".to_string(), png(32)),
-            ("https://a.example/other".to_string(), png(16)),
-            ("https://visited.example/".to_string(), png(32)),
-            ("https://not-bookmarked.example/".to_string(), png(32)),
-        ];
-        assert_eq!(cache.import(&icons, &hosts), 1);
+        // Firefox keeps SVG icons too; we cannot draw them, so the caller must offer the next one.
+        assert!(!cache.import("https://a.example/page", b"<svg/>"));
+        assert!(cache.import("https://a.example/", &png(32)));
+        assert!(cache.import("https://visited.example/", &png(32)));
         assert_eq!(cache.get("https://a.example/x").unwrap().size().width, 32);
         // An icon LiteBrowser fetched itself is newer than anything in another browser's cache.
         assert_eq!(cache.get("https://visited.example/").unwrap().size().width, 8);
-        assert!(cache.get("https://not-bookmarked.example/").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

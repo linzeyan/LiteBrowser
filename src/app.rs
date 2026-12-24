@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelExt, ModelRc, SharedString, VecModel};
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller, ICoreWebView2Environment};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -410,13 +410,17 @@ fn webview_password_key(paths: &Paths) -> Option<import::crypto::Key> {
     import::crypto::key_from_local_state(&local_state, &platform::dpapi_unprotect)
 }
 
+/// More chips than fit on the widest screen (an icon-only one takes 34 px). The » menu lists the
+/// rest from the bookmarks themselves.
+const MAX_BAR_CHIPS: usize = 256;
+
 // Icons.folder and Icons.globe in app.slint, for native menus.
 const FOLDER_GLYPH: &str = "M 3.5 6.5 A 1.5 1.5 0 0 1 5 5 L 9.5 5 L 11.5 7 L 19 7 A 1.5 1.5 0 0 1 20.5 8.5 L 20.5 17.5 A 1.5 1.5 0 0 1 19 19 L 5 19 A 1.5 1.5 0 0 1 3.5 17.5 Z";
 const GLOBE_GLYPH: &str = "M 3.5 12 A 8.5 8.5 0 1 0 20.5 12 A 8.5 8.5 0 1 0 3.5 12 M 3.5 12 L 20.5 12 M 12 3.5 A 5 8.5 0 0 0 12 20.5 A 5 8.5 0 0 0 12 3.5";
 
 /// What a bookmark menu's icons are drawn with, at the menu's pixel size.
 struct MenuIcons<'a> {
-    favicons: &'a mut FaviconCache,
+    favicons: &'a FaviconCache,
     px: u32,
     folder: Option<platform::MenuIcon>,
     globe: Option<platform::MenuIcon>,
@@ -697,7 +701,7 @@ struct App {
     status_message: String,
     status_message_ms: u64,
     window_state: Option<WindowState>,
-    favicons: FaviconCache,
+    favicons: Rc<FaviconCache>,
     system_memory_free: u64,
     /// Detected browser profiles for the import page, in UI order.
     import_profiles: Vec<Profile>,
@@ -758,9 +762,15 @@ impl App {
         };
         ui.set_tabs(ModelRc::from(models.tabs.clone()));
         ui.set_suggestions(ModelRc::from(models.suggestions.clone()));
-        ui.set_bookmark_items(ModelRc::from(models.bookmarks.clone()));
+        // Icons are read as rows come into view: one for every site at once would be thousands of files.
+        let favicons = Rc::new(FaviconCache::new(paths.root.join("favicons")));
+        let with_icons = |links: &Rc<VecModel<LinkData>>| {
+            let favicons = favicons.clone();
+            ModelRc::new(links.clone().map(move |link| LinkData { favicon: favicons.get(&link.url).unwrap_or_default(), ..link }))
+        };
+        ui.set_bookmark_items(with_icons(&models.bookmarks));
         ui.set_bar_items(ModelRc::from(models.bar.clone()));
-        ui.set_history_items(ModelRc::from(models.history.clone()));
+        ui.set_history_items(with_icons(&models.history));
         ui.set_top_sites(ModelRc::from(models.top_sites.clone()));
         ui.set_extensions(ModelRc::from(models.extensions.clone()));
         ui.set_import_profiles(ModelRc::from(models.import_profiles.clone()));
@@ -774,7 +784,6 @@ impl App {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
 
-        let favicons = FaviconCache::new(paths.root.join("favicons"));
         let mut app = Self {
             blocklist: Rc::new(Blocklist::load(&paths.blocklist())),
             bookmarks: Bookmarks::load(&paths.bookmarks()),
@@ -1456,18 +1465,7 @@ impl App {
             self.quit("the last tab was closed");
             return;
         }
-        let tab = self.tabs.remove(idx);
-        log!("tab {}: closed ({})", tab.id, tab.site());
-        if !tab.url.is_empty() && !tab.private {
-            self.closed.push(SessionTab { url: tab.url.clone(), title: tab.title.clone(), pinned: tab.pinned });
-            if self.closed.len() > 25 {
-                self.closed.remove(0);
-            }
-        }
-        let opener = tab.opener;
-        drop(tab); // closes its WebView
-        self.session_dirty = true;
-
+        let opener = self.remove_tab(idx);
         if idx < self.active {
             self.active -= 1;
         } else if idx == self.active {
@@ -1476,6 +1474,21 @@ impl App {
         }
         let active = self.active;
         self.activate(active);
+    }
+
+    /// Takes a tab out of the strip, closing its WebView, and returns its opener. The caller puts
+    /// `active` right.
+    fn remove_tab(&mut self, idx: usize) -> Option<TabId> {
+        let tab = self.tabs.remove(idx);
+        log!("tab {}: closed ({})", tab.id, tab.site());
+        if !tab.url.is_empty() && !tab.private {
+            self.closed.push(SessionTab { url: tab.url.clone(), title: tab.title.clone(), pinned: tab.pinned });
+            if self.closed.len() > 25 {
+                self.closed.remove(0);
+            }
+        }
+        self.session_dirty = true;
+        tab.opener
     }
 
     fn navigate_active(&mut self, url: String) {
@@ -2530,6 +2543,7 @@ impl App {
         let minimized = self.ui.window().is_minimized();
         if minimized != self.minimized {
             self.minimized = minimized;
+            self.refresh_tabs();
             // A minimized browser lets the visible page trim its memory too.
             if let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
                 view.set_low_memory(minimized);
@@ -2614,7 +2628,9 @@ impl App {
             .map(|t| TabData {
                 title: t.title.clone().into(),
                 url: t.url.clone().into(),
-                loading: t.loading && (t.view.is_some() || t.creating),
+                // The spinner redraws 60 times a second: not for a frozen page, which gets no
+                // further, nor while minimized.
+                loading: t.loading && !t.suspended && !self.minimized && (t.view.is_some() || t.creating),
                 discarded: t.residency() == Residency::Discarded && page_of(&t.url) == Page::Web,
                 suspended: t.suspended,
                 pinned: t.pinned,
@@ -2683,28 +2699,32 @@ impl App {
     }
 
     fn refresh_bookmarks(&mut self) {
-        let entries: Vec<(String, String, String)> =
-            self.bookmarks.items().iter().map(|b| (b.title.clone(), b.url.clone(), b.folder.clone())).collect();
-        let items: Vec<LinkData> = entries
-            .into_iter()
-            .map(|(title, url, folder)| LinkData {
-                title: title.into(),
-                detail: folder.into(),
-                favicon: self.favicons.get(&url).unwrap_or_default(),
-                url: url.into(),
+        // The bookmarks page asks again when it comes on screen; until then only the bar shows.
+        let listed = if self.page() == Page::Bookmarks { self.bookmarks.items() } else { &[] };
+        let items: Vec<LinkData> = listed
+            .iter()
+            .map(|b| LinkData {
+                title: b.title.as_str().into(),
+                detail: b.folder.as_str().into(),
+                url: b.url.as_str().into(),
+                ..LinkData::default()
             })
             .collect();
         let bar: Vec<BarItemData> = self
             .bar_entries()
             .into_iter()
+            .take(MAX_BAR_CHIPS)
             .map(|entry| match entry {
-                FolderEntry::Bookmark(i) => BarItemData {
-                    title: items[i].title.clone(),
-                    url: items[i].url.clone(),
-                    favicon: items[i].favicon.clone(),
-                    index: i as i32,
-                    folder: false,
-                },
+                FolderEntry::Bookmark(i) => {
+                    let b = &self.bookmarks.items()[i];
+                    BarItemData {
+                        title: b.title.as_str().into(),
+                        url: b.url.as_str().into(),
+                        favicon: self.favicons.get(&b.url).unwrap_or_default(),
+                        index: i as i32,
+                        folder: false,
+                    }
+                }
                 FolderEntry::Folder(path, name) => {
                     BarItemData { title: name.into(), url: path.into(), favicon: Image::default(), index: -1, folder: true }
                 }
@@ -2736,8 +2756,8 @@ impl App {
             .map(|(url, title, last_visit)| LinkData {
                 title: if title.is_empty() { url.clone().into() } else { title.into() },
                 detail: storage::relative_time(last_visit, now).into(),
-                favicon: self.favicons.get(&url).unwrap_or_default(),
                 url: url.into(),
+                ..LinkData::default()
             })
             .collect();
         self.models.history.set_vec(items);
@@ -2998,7 +3018,7 @@ impl App {
         // Menu icons are small icons: 16 px at 100 %.
         let px = (16.0 * scale).round() as u32;
         let mut icons = MenuIcons {
-            favicons: &mut self.favicons,
+            favicons: &self.favicons,
             px,
             folder: favicon::menu_glyph(FOLDER_GLYPH, px),
             globe: favicon::menu_glyph(GLOBE_GLYPH, px),
@@ -3067,23 +3087,32 @@ impl App {
     }
 
     fn close_other_tabs(&mut self, keep: usize) {
-        let Some(keep_id) = self.tabs.get(keep).map(|t| t.id) else { return };
-        let ids: Vec<TabId> = self.tabs.iter().filter(|t| t.id != keep_id && !t.pinned).map(|t| t.id).collect();
-        for id in ids {
-            if let Some(i) = self.index_of(id) {
-                self.close_tab(i);
-            }
-        }
+        let doomed = |i: usize, t: &Tab| i != keep && !t.pinned;
+        self.close_tabs(keep, doomed);
     }
 
     fn close_tabs_to_right(&mut self, from: usize) {
-        let ids: Vec<TabId> =
-            self.tabs.iter().skip(from + 1).filter(|t| !t.pinned).map(|t| t.id).collect();
+        self.close_tabs(from, |i, t| i > from && !t.pinned);
+    }
+
+    /// Closes the tabs `doomed` picks, and ends on `keep` if the one in front is among them. All
+    /// at once: closed one by one, each would bring the next doomed tab to the front and load it.
+    fn close_tabs(&mut self, keep: usize, doomed: impl Fn(usize, &Tab) -> bool) {
+        if keep >= self.tabs.len() {
+            return;
+        }
+        let ids: Vec<TabId> = self.tabs.iter().enumerate().filter(|(i, t)| doomed(*i, t)).map(|(_, t)| t.id).collect();
+        if ids.contains(&self.tabs[self.active].id) {
+            self.activate(keep);
+        }
+        let front = self.tabs[self.active].id;
         for id in ids {
             if let Some(i) = self.index_of(id) {
-                self.close_tab(i);
+                self.remove_tab(i);
             }
         }
+        self.active = self.index_of(front).unwrap_or(0);
+        self.activate(self.active);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -3120,27 +3149,14 @@ impl App {
         }
         let what = import::Selection { bookmarks: want_bookmarks, history: want_history };
         let scratch = self.paths.root.join("import-tmp");
-        let (mut n_bm, mut n_hist, mut errors, mut icons) = (0usize, 0usize, Vec::new(), Vec::new());
-        let now = storage::now_secs();
-        for i in selected {
-            let profile = self.import_profiles[i].clone();
-            let data = import::read_profile(&profile, what, &scratch);
+        let (mut n_bm, mut n_hist, mut errors) = (0usize, 0usize, Vec::new());
+        for &i in &selected {
+            let data = import::read_profile(&self.import_profiles[i], what, &scratch);
             errors.extend(data.errors);
-            icons.extend(data.icons);
-            for b in data.bookmarks {
-                if self.bookmarks.contains(&b.url) {
-                    self.bookmarks.file_if_loose(&b.url, &b.folder);
-                } else {
-                    self.bookmarks.add(&b.url, &b.title, &b.folder);
-                    n_bm += 1;
-                }
-            }
-            for v in data.history {
-                self.history.record(&v.url, &v.title, if v.last_visit > 0 { v.last_visit } else { now });
-                n_hist += 1;
-            }
+            n_bm += self.bookmarks.import(data.bookmarks);
+            n_hist += data.history.len();
+            self.history.import(data.history, storage::now_secs());
         }
-        let _ = std::fs::remove_dir_all(&scratch);
         // Icons for what is on screen right after the import (bookmarks, new-tab tiles), so they
         // don't stay globes until each site is visited. The rest arrive as sites are visited.
         let hosts: HashSet<String> = self
@@ -3151,7 +3167,12 @@ impl App {
             .chain(self.history.top_sites(8).into_iter().map(|h| h.url.as_str()))
             .filter_map(url_input::host_of)
             .collect();
-        self.favicons.import(&icons, &hosts);
+        if want_bookmarks || want_history {
+            for i in selected {
+                import::read_icons(&self.import_profiles[i], &scratch, hosts.clone(), |url, bytes| self.favicons.import(url, bytes));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
         self.bookmarks.save_if_dirty();
         self.history.save_if_dirty();
         self.refresh_bookmarks();

@@ -3,7 +3,18 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::{copy_db, open_db, BrowserKind, ImportData, ImportedBookmark, ImportedVisit, Profile, Selection};
+use super::{copy_db, open_db, BrowserKind, IconDb, ImportData, ImportedBookmark, ImportedVisit, Profile, Selection};
+
+/// Page icons, plus root icons (/favicon.ico), which Firefox keeps per site, not per page.
+pub(super) const ICONS: IconDb = IconDb {
+    file: "favicons.sqlite",
+    pages: "SELECT url, id FROM (\
+                SELECT p.page_url AS url, i.id AS id, i.width AS width FROM moz_icons_to_pages ip \
+                JOIN moz_pages_w_icons p ON p.id = ip.page_id JOIN moz_icons i ON i.id = ip.icon_id WHERE i.data IS NOT NULL \
+                UNION ALL SELECT icon_url, id, width FROM moz_icons WHERE root = 1 AND data IS NOT NULL) \
+            ORDER BY abs(width - 32)",
+    image: "SELECT data FROM moz_icons WHERE id = ?1",
+};
 
 /// Lists Firefox profiles from `profiles.ini`.
 pub fn profiles(firefox_dir: &Path) -> Vec<Profile> {
@@ -65,17 +76,6 @@ pub fn read(profile: &Profile, what: Selection, scratch: &Path) -> ImportData {
             Err(e) => data.errors.push(e),
         }
     }
-    // Page icons, plus root icons (/favicon.ico), which Firefox keeps per site, not per page.
-    data.icons = super::read_icons(
-        &profile.dir.join("favicons.sqlite"),
-        scratch,
-        "firefox-favicons.sqlite",
-        "SELECT url, data FROM (\
-             SELECT p.page_url AS url, i.data AS data, i.width AS width FROM moz_icons_to_pages ip \
-             JOIN moz_pages_w_icons p ON p.id = ip.page_id JOIN moz_icons i ON i.id = ip.icon_id \
-             UNION ALL SELECT icon_url, data, width FROM moz_icons WHERE root = 1) \
-         WHERE data IS NOT NULL ORDER BY abs(width - 32)",
-    );
     data
 }
 

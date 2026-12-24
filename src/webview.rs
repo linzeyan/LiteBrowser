@@ -169,8 +169,11 @@ fn post_engine(tab: TabId, event: EngineEvent) {
     post(Event::Engine(tab, event));
 }
 
-/// Reads an `IStream` (e.g. a favicon PNG) fully into memory.
-fn read_stream(stream: &IStream) -> Vec<u8> {
+/// More than any real favicon.
+const MAX_FAVICON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads an `IStream` into memory, up to about `max` bytes.
+fn read_stream(stream: &IStream, max: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -179,8 +182,7 @@ fn read_stream(stream: &IStream) -> Vec<u8> {
         if read > 0 {
             out.extend_from_slice(&chunk[..read as usize]);
         }
-        // Stop at end of stream (0 bytes) or on a hard error; a favicon is never this large.
-        if read == 0 || hr.is_err() || out.len() > 2 * 1024 * 1024 {
+        if read == 0 || hr.is_err() || out.len() > max {
             break;
         }
     }
@@ -607,7 +609,7 @@ impl WebView {
                         let handler = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
                             if result.is_ok() {
                                 if let Some(stream) = stream {
-                                    let bytes = read_stream(&stream);
+                                    let bytes = read_stream(&stream, MAX_FAVICON_BYTES);
                                     if !bytes.is_empty() {
                                         post_engine(tab, EngineEvent::Favicon(bytes));
                                     }
@@ -822,7 +824,7 @@ impl WebView {
                     unsafe {
                         let _ = for_read.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None);
                     }
-                    Ok(read_stream(&for_read))
+                    Ok(read_stream(&for_read, usize::MAX))
                 }
                 Err(e) => Err(hresult_message(&e)),
             });
@@ -1003,7 +1005,7 @@ fn install_blocker(
 ) -> windows::core::Result<()> {
     unsafe {
         let wv22 = core.cast::<ICoreWebView2_22>().ok();
-        for pattern in blocklist.filter_patterns().iter().take(8000) {
+        for pattern in blocklist.filter_patterns().iter() {
             let pattern = HSTRING::from(pattern.as_str());
             match &wv22 {
                 // Also covers service workers, which the legacy filter misses.
@@ -1152,4 +1154,19 @@ pub fn change_extension(
             log!("extension change failed: {}", hresult_message(&e));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shipped in v0.3.2: the MCP screenshot of a page full of pictures came back cut off at
+    /// 2 MB, a PNG nothing can open.
+    #[test]
+    fn regression_fb20261224b_large_screenshots_are_read_whole() {
+        let png = vec![7u8; 3 * 1024 * 1024];
+        let stream = || unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(&png)) }.unwrap();
+        assert_eq!(read_stream(&stream(), usize::MAX).len(), png.len());
+        assert!(read_stream(&stream(), MAX_FAVICON_BYTES).len() < MAX_FAVICON_BYTES + 16 * 1024, "a favicon stays capped");
+    }
 }

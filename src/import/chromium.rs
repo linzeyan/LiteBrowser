@@ -3,7 +3,14 @@
 
 use std::path::Path;
 
-use super::{copy_db, open_db, BrowserKind, ImportData, ImportedBookmark, ImportedVisit, Profile, Selection};
+use super::{copy_db, open_db, BrowserKind, IconDb, ImportData, ImportedBookmark, ImportedVisit, Profile, Selection};
+
+pub(super) const ICONS: IconDb = IconDb {
+    file: "Favicons",
+    pages: "SELECT m.page_url, b.id FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id \
+            WHERE b.image_data IS NOT NULL ORDER BY abs(b.width - 32)",
+    image: "SELECT image_data FROM favicon_bitmaps WHERE id = ?1",
+};
 
 /// Lists profiles under a Chromium `User Data` directory, named from `Local State`.
 pub fn profiles(kind: BrowserKind, user_data: &Path) -> Vec<Profile> {
@@ -61,15 +68,6 @@ pub fn read(profile: &Profile, what: Selection, scratch: &Path) -> ImportData {
             Ok(mut h) => data.history.append(&mut h),
             Err(e) => data.errors.push(e),
         }
-    }
-    if what.bookmarks || what.history {
-        data.icons = super::read_icons(
-            &profile.dir.join("Favicons"),
-            scratch,
-            "chromium-favicons.sqlite",
-            "SELECT m.page_url, b.image_data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id \
-             WHERE b.image_data IS NOT NULL ORDER BY abs(b.width - 32)",
-        );
     }
     data
 }

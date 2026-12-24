@@ -34,6 +34,8 @@ pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<A
         return Err("WebView2 密碼資料庫格式不符，略過密碼匯入。".into());
     }
     let existing = existing_keys(&conn)?;
+    // One commit for all: each commit waits for the disk, and this runs before the window shows.
+    let tx = conn.unchecked_transaction().map_err(|e| format!("寫入密碼失敗：{e}"))?;
 
     let mut applied = Applied::default();
     for login in logins {
@@ -49,9 +51,10 @@ pub fn apply(login_data: &Path, key: &Key, logins: &[ImportedLogin]) -> Result<A
             continue;
         };
         let origin = origin_of(&login.origin).map(|o| format!("{o}/")).unwrap_or_else(|| realm.clone());
-        insert_login(&conn, &columns, &origin, &realm, &login.username, &encrypted)?;
+        insert_login(&tx, &columns, &origin, &realm, &login.username, &encrypted)?;
         applied.added += 1;
     }
+    tx.commit().map_err(|e| format!("寫入密碼失敗：{e}"))?;
     Ok(applied)
 }
 
@@ -197,7 +200,7 @@ fn chromium_now() -> i64 {
 
 /// Creates a `logins` table close enough to Chromium's for the writer to be exercised in tests.
 #[cfg(test)]
-fn create_test_logins_table(conn: &rusqlite::Connection) {
+pub(crate) fn create_test_logins_table(conn: &rusqlite::Connection) {
     conn.execute_batch(
         "CREATE TABLE logins(
             origin_url TEXT NOT NULL,

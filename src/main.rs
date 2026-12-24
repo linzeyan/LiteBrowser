@@ -17,6 +17,9 @@ mod tabs;
 mod update;
 mod url_input;
 
+#[cfg(test)]
+mod stress;
+
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]

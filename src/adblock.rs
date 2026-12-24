@@ -41,6 +41,10 @@ const BUILTIN: &[&str] = &[
     "bat.bing.com",
 ];
 
+/// Every new page view adds every filter, on the UI thread. Past this many, one filter that lets
+/// all requests through to us is faster.
+const MAX_DOMAIN_FILTERS: usize = 100;
+
 #[derive(Clone, Debug, Default)]
 pub struct Blocklist {
     domains: BTreeSet<String>,
@@ -101,12 +105,13 @@ impl Blocklist {
         crate::url_input::host_of(url).is_some_and(|h| self.is_blocked_host(&h))
     }
 
-    /// WebView2 `AddWebResourceRequestedFilter` URI patterns covering every domain and its subdomains.
+    /// WebView2 `AddWebResourceRequestedFilter` URI patterns that let every request to a listed
+    /// domain or its subdomains through to us, and a few others: check with `is_blocked_url`.
     pub fn filter_patterns(&self) -> Vec<String> {
-        self.domains
-            .iter()
-            .flat_map(|d| [format!("*://{d}/*"), format!("*://*.{d}/*")])
-            .collect()
+        if self.domains.len() > MAX_DOMAIN_FILTERS {
+            return vec!["*".into()];
+        }
+        self.domains.iter().map(|d| format!("*://*{d}/*")).collect()
     }
 }
 
@@ -145,6 +150,17 @@ mod tests {
     fn patterns_cover_subdomains() {
         let mut list = Blocklist::default();
         list.add_lines("a.com");
-        assert_eq!(list.filter_patterns(), vec!["*://a.com/*", "*://*.a.com/*"]);
+        assert_eq!(list.filter_patterns(), vec!["*://*a.com/*"]);
+    }
+
+    /// Shipped in v0.3.2: with a hosts file of 4,000 lines in blocklist.txt every new tab froze the
+    /// window for over 30 seconds, and lines past the 4,000th blocked nothing.
+    #[test]
+    fn regression_fb20261224c_a_long_blocklist_adds_one_filter() {
+        let mut list = Blocklist::default();
+        list.add_lines(&(0..10_000).map(|i| format!("0.0.0.0 ads{i}.example.com\n")).collect::<String>());
+        assert_eq!(list.filter_patterns(), vec!["*"]);
+        assert!(list.is_blocked_url("https://cdn.ads9999.example.com:8443/x"));
+        assert!(!list.is_blocked_url("https://example.com/?u=http://ads1.example.com/"));
     }
 }
