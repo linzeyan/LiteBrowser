@@ -5,18 +5,20 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos, GetMenuItemCount,
-    GetWindowThreadProcessId, SendMessageW, SetForegroundWindow, SetMenuItemInfoW, TrackPopupMenuEx, HMENU, MENUITEMINFOW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+    AllowSetForegroundWindow, AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, EndMenu, FindWindowW, GetClassNameW,
+    GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetWindowThreadProcessId, MenuItemFromPoint, MessageBoxW, SendMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MIIM_ID, MSG, MSGF_MENU,
+    WH_MSGFILTER, WM_LBUTTONUP, WM_MBUTTONUP, SetForegroundWindow, SetMenuItemInfoW, TrackPopupMenuEx, HMENU, MENUITEMINFOW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
     TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WM_COPYDATA,
 };
@@ -241,7 +243,8 @@ pub struct MenuIcon {
 pub enum MenuItem {
     Entry { id: u32, label: String, checked: bool, enabled: bool, icon: Option<MenuIcon> },
     Separator,
-    Submenu { label: String, items: Vec<MenuItem>, icon: Option<MenuIcon> },
+    /// `id` names the submenu itself to `popup_links_below`.
+    Submenu { id: u32, label: String, items: Vec<MenuItem>, icon: Option<MenuIcon> },
 }
 
 impl MenuItem {
@@ -262,6 +265,8 @@ impl MenuItem {
 thread_local! {
     static OWNER: RefCell<Option<HWND>> = const { RefCell::new(None) };
     static MENUS_DARK: Cell<bool> = const { Cell::new(false) };
+    /// What `link_menu_hook` caught: the item's id, and whether Shift was held.
+    static LINK_PICK: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
 }
 
 /// Makes the native menus dark or light to match the browser. Windows has no public switch for
@@ -309,10 +314,65 @@ pub fn popup_menu_below(items: &[MenuItem], x: i32, y: i32, right_aligned: bool)
     track_menu(items, pt, TPM_RETURNCMD | TPM_RIGHTBUTTON | align | TPM_TOPALIGN)
 }
 
-/// Whether Ctrl is held, as of the last input this thread took: right after a menu returns, the
-/// click that picked the item.
-pub fn ctrl_down() -> bool {
-    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+/// `popup_menu_below` for a menu of links. Besides the chosen id, says whether the pick asks for a
+/// new tab as Chrome's menus do (the middle button, Ctrl or Shift) and, if so, whether that tab
+/// comes to the front (Shift). A submenu can be picked that way too.
+pub fn popup_links_below(items: &[MenuItem], x: i32, y: i32, right_aligned: bool) -> (u32, Option<bool>) {
+    LINK_PICK.set(None);
+    let hook = unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(link_menu_hook), None, GetCurrentThreadId()) };
+    let chosen = popup_menu_below(items, x, y, right_aligned);
+    if let Ok(hook) = hook {
+        let _ = unsafe { UnhookWindowsHookEx(hook) };
+    }
+    match LINK_PICK.take() {
+        Some((id, front)) => (id, Some(front)),
+        None => (chosen, (key_down(VK_CONTROL) || key_down(VK_SHIFT)).then(|| key_down(VK_SHIFT))),
+    }
+}
+
+/// Whether a key is held, as of the last input this thread took.
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
+/// Windows menus ignore the middle button, and a click on a submenu only opens it.
+unsafe extern "system" fn link_menu_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        let msg = &*(lparam.0 as *const MSG);
+        let shift = key_down(VK_SHIFT);
+        if msg.message == WM_MBUTTONUP || (msg.message == WM_LBUTTONUP && (shift || key_down(VK_CONTROL))) {
+            if let Some(id) = menu_item_at(msg.pt) {
+                LINK_PICK.set(Some((id, shift)));
+                let _ = EndMenu();
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// The id of the item under a screen point, in whichever open menu or submenu is there.
+unsafe fn menu_item_at(pt: POINT) -> Option<u32> {
+    const MN_GETHMENU: u32 = 0x01E1;
+    let hwnd = WindowFromPoint(pt);
+    let mut class = [0u16; 16];
+    let len = GetClassNameW(hwnd, &mut class) as usize;
+    if String::from_utf16_lossy(&class[..len]) != "#32768" {
+        return None;
+    }
+    let menu = HMENU(SendMessageW(hwnd, MN_GETHMENU, None, None).0 as *mut _);
+    let position = u32::try_from(MenuItemFromPoint(None, menu, pt)).ok()?;
+    let mut info =
+        MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_ID, ..Default::default() };
+    GetMenuItemInfoW(menu, position, true, &mut info).ok()?;
+    (info.wID != 0).then_some(info.wID)
+}
+
+/// Asks a yes-or-no question over the owner window.
+pub fn confirm(question: &str) -> bool {
+    let owner = OWNER.with(|o| *o.borrow());
+    let flags = MB_OKCANCEL | MB_ICONQUESTION;
+    unsafe { MessageBoxW(owner, &HSTRING::from(question), windows::core::w!("LiteBrowser"), flags) == IDOK }
 }
 
 fn track_menu(items: &[MenuItem], pt: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> u32 {
@@ -519,7 +579,7 @@ unsafe fn append(menu: HMENU, item: &MenuItem, bitmaps: &mut Vec<HBITMAP>) {
             let _ = AppendMenuW(menu, flags, *id as usize, &text);
             set_last_icon(menu, icon.as_ref(), bitmaps);
         }
-        MenuItem::Submenu { label, items, icon } => {
+        MenuItem::Submenu { id, label, items, icon } => {
             // Destroying the parent menu destroys attached submenus too.
             let Ok(sub) = CreatePopupMenu() else { return };
             for item in items {
@@ -527,6 +587,14 @@ unsafe fn append(menu: HMENU, item: &MenuItem, bitmaps: &mut Vec<HBITMAP>) {
             }
             let text = HSTRING::from(label.as_str());
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &text);
+            let info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID,
+                wID: *id,
+                ..Default::default()
+            };
+            let last = GetMenuItemCount(Some(menu)) - 1;
+            let _ = SetMenuItemInfoW(menu, last as u32, true, &info);
             set_last_icon(menu, icon.as_ref(), bitmaps);
         }
     }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
+    CallDevToolsProtocolMethodCompletedHandler,
     take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler, CapturePreviewCompletedHandler,
     ContainsFullScreenElementChangedEventHandler,
     ExecuteScriptCompletedHandler, GetProcessExtendedInfosCompletedHandler,
@@ -475,7 +476,8 @@ impl WebView {
                     // A sized/positioned window is a popup (e.g. a login dialog) that needs window.opener,
                     // so it always gets a live WebView. Ctrl/middle clicks become lazy background tabs.
                     let popup = has_size.as_bool() || has_pos.as_bool();
-                    let background = !popup && (modifiers().ctrl || crate::win::page_background_click());
+                    let keys = modifiers();
+                    let background = !popup && !keys.shift && (keys.ctrl || crate::win::page_background_click());
                     post_engine(
                         tab,
                         EngineEvent::NewWindow(NewWindowRequest {
@@ -698,6 +700,23 @@ impl WebView {
         }
     }
 
+    /// Finds the address `offset` steps away in the tab's history. WebView2 itself can only go there.
+    pub fn history_url(&self, offset: i32, done: impl FnOnce(String) + 'static) {
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+            if let Some(url) = result.ok().and_then(|()| history_entry(&json, offset)) {
+                done(url);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = self.core.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.getNavigationHistory"),
+                &HSTRING::from("{}"),
+                &handler,
+            );
+        }
+    }
+
     pub fn go_back(&self) {
         unsafe {
             let _ = self.core.GoBack();
@@ -915,6 +934,13 @@ impl WebView {
         unsafe { wv20.FrameId(&mut id) }.ok()?;
         Some(id)
     }
+}
+
+/// The url `offset` entries away from the current one in a `Page.getNavigationHistory` answer.
+fn history_entry(json: &str, offset: i32) -> Option<String> {
+    let history: serde_json::Value = serde_json::from_str(json).ok()?;
+    let at = usize::try_from(history["currentIndex"].as_i64()? + i64::from(offset)).ok()?;
+    Some(history["entries"].get(at)?["url"].as_str()?.to_string())
 }
 
 /// One WebView2 process. For a renderer, `pages` holds the main-frame id of every page it runs a
@@ -1168,5 +1194,15 @@ mod tests {
         let stream = || unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(&png)) }.unwrap();
         assert_eq!(read_stream(&stream(), usize::MAX).len(), png.len());
         assert!(read_stream(&stream(), MAX_FAVICON_BYTES).len() < MAX_FAVICON_BYTES + 16 * 1024, "a favicon stays capped");
+    }
+
+    /// A middle click on ← or → opens the page the button would have gone to.
+    #[test]
+    fn the_pages_around_the_current_one_are_found_in_the_history() {
+        let json = r#"{"currentIndex":1,"entries":[{"id":4,"url":"https://a.test/"},{"id":7,"url":"https://b.test/"},{"id":9,"url":"https://c.test/"}]}"#;
+        assert_eq!(history_entry(json, -1).as_deref(), Some("https://a.test/"));
+        assert_eq!(history_entry(json, 1).as_deref(), Some("https://c.test/"));
+        assert_eq!(history_entry(json, -2), None);
+        assert_eq!(history_entry(json, 2), None);
     }
 }

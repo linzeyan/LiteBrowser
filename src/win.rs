@@ -9,6 +9,7 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState, VK_CAPITAL, VK_CONTROL, VK_MENU,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,7 +29,7 @@ thread_local! {
     /// The web page window that had keyboard focus when ours was deactivated.
     static PAGE_FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// Whether the last mouse press in a web page asks for a background tab (middle, or left with
-    /// Ctrl), and when it happened.
+    /// Ctrl, and no Shift), and when it happened.
     static PAGE_PRESS: Cell<Option<(bool, Instant)>> = const { Cell::new(None) };
     /// Owner for every window Slint creates once the main window is up; see `own_later_windows`.
     static DIALOG_OWNER: Cell<Option<HWND>> = const { Cell::new(None) };
@@ -182,10 +183,8 @@ unsafe extern "system" fn subclass_proc(
         WM_PARENTNOTIFY => {
             let event = (wparam.0 & 0xFFFF) as u32;
             if matches!(event, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN) {
-                // The physical key, read now: Ctrl goes to the page's window in WebView2's process,
-                // so this thread's own key state need not have seen it.
-                let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
-                let background = event == WM_MBUTTONDOWN || (event == WM_LBUTTONDOWN && ctrl);
+                let new_tab = event == WM_MBUTTONDOWN || (event == WM_LBUTTONDOWN && ctrl_held());
+                let background = new_tab && !shift_held();
                 PAGE_PRESS.set(Some((background, Instant::now())));
             }
         }
@@ -273,6 +272,17 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
         }
         SetForegroundWindow(hwnd).as_bool()
     }
+}
+
+/// The physical Ctrl key, read now: with the keyboard in a web page, keys go to the page's window
+/// in WebView2's process, so this thread's own key state need not have seen it.
+pub fn ctrl_held() -> bool {
+    unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
+}
+
+/// The physical Shift key, as `ctrl_held`.
+pub fn shift_held() -> bool {
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
 /// Whether a window the page asks for now comes from a middle or Ctrl click: the last press in a

@@ -177,6 +177,43 @@ global Icons {
     out property <string> dock-right: "M 4 5 L 20 5 L 20 19 L 4 19 Z M 14 5 L 14 19";
 }
 
+// The keys held right now. A middle click leaves the keyboard in the web page, where Slint hears
+// of no key, so the pointer event's own modifiers would miss the Shift.
+export global Keys {
+    callback ctrl() -> bool;
+    callback shift() -> bool;
+}
+
+// The click area of anything that leads to a page. As in Chrome, the middle button or Ctrl opens it
+// in a new tab, and Shift brings that tab to the front.
+component LinkArea inherits TouchArea {
+    // Off for what looks the same but leads nowhere: Ctrl then changes nothing.
+    in property <bool> links: true;
+    callback open;
+    callback open-tab(bool);
+    callback pointer(PointerEvent);
+    // The keys as of the left press: TouchArea emits `clicked` before the release's pointer event.
+    property <bool> tab-press;
+    property <bool> front-press;
+
+    clicked => {
+        if (root.links && root.tab-press) {
+            root.open-tab(root.front-press);
+        } else {
+            root.open();
+        }
+    }
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            root.front-press = Keys.shift();
+            root.tab-press = root.front-press || Keys.ctrl();
+        } else if (root.links && e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
+            root.open-tab(Keys.shift());
+        }
+        root.pointer(e);
+    }
+}
+
 // Round toolbar button with Chrome's 34px circular hover.
 component IconButton inherits Rectangle {
     in property <string> icon;
@@ -190,17 +227,24 @@ component IconButton inherits Rectangle {
     in property <length> size: 34px;
     in property <length> icon-size: 20px;
     in property <color> icon-color: Theme.icon;
+    // The button leads to a page, which a middle or Ctrl click opens in a new tab.
+    in property <bool> links;
     callback clicked;
+    callback open-tab(bool);
 
     width: root.size;
     height: root.size;
     border-radius: self.height / 2;
     background: !root.enabled ? transparent : touch.pressed || root.active ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
 
-    touch := TouchArea {
+    touch := LinkArea {
         enabled: root.enabled;
-        clicked => {
+        links: root.links;
+        open => {
             root.clicked();
+        }
+        open-tab(front) => {
+            root.open-tab(front);
         }
     }
 
@@ -546,19 +590,17 @@ component SuggestionRow inherits Rectangle {
     in property <SuggestionData> item;
     in property <bool> selected;
     callback clicked;
-    callback middle-clicked;
+    callback open-tab(bool);
 
     height: 36px;
     background: root.selected ? Theme.hover : touch.has-hover ? Theme.row-hover : transparent;
 
-    touch := TouchArea {
-        clicked => {
+    touch := LinkArea {
+        open => {
             root.clicked();
         }
-        pointer-event(e) => {
-            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
-                root.middle-clicked();
-            }
+        open-tab(front) => {
+            root.open-tab(front);
         }
     }
 
@@ -618,30 +660,20 @@ component LinkRow inherits Rectangle {
     in property <string> icon: Icons.globe;
     in property <image> favicon;
     callback clicked;
-    callback middle-clicked;
+    callback open-tab(bool);
     callback remove;
     callback edit;
-    // Ctrl as of the left press: TouchArea emits `clicked` before the release's pointer event.
-    property <bool> ctrl-press;
 
     height: 48px;
     background: touch.has-hover ? Theme.row-hover : transparent;
 
-    touch := TouchArea {
+    touch := LinkArea {
         mouse-cursor: pointer;
-        clicked => {
-            if (root.ctrl-press) {
-                root.middle-clicked();
-            } else {
-                root.clicked();
-            }
+        open => {
+            root.clicked();
         }
-        pointer-event(e) => {
-            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                root.ctrl-press = e.modifiers.control;
-            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
-                root.middle-clicked();
-            }
+        open-tab(front) => {
+            root.open-tab(front);
         }
     }
 
@@ -822,46 +854,39 @@ component BarChip inherits Rectangle {
     // This chip is being dragged to a new place on the bar.
     in property <bool> dragging;
     callback clicked;
-    callback middle-clicked;
+    callback open-tab(bool);
     callback right-clicked;
     // The left button went down / moved / came up, with the pointer's x in window coordinates;
     // released(false) when the press was lost. As TabItem's, for dragging the chip along the bar.
     callback pressed(length);
     callback dragged(length);
     callback released(bool);
-    // Ctrl as of the left press: TouchArea emits `clicked` before the release's pointer event.
-    property <bool> ctrl-press;
 
     border-radius: 14px;
     background: root.dragging ? Theme.hover : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : transparent;
     opacity: root.dragging ? 0.5 : 1;
     max-width: 180px;
 
-    touch := TouchArea {
+    touch := LinkArea {
         mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.default;
         moved => {
             if (self.pressed) {
                 root.dragged(self.absolute-position.x + self.mouse-x);
             }
         }
-        clicked => {
-            // A folder still opens its menu; there is no tab to open it in.
-            if (root.ctrl-press && !root.folder) {
-                root.middle-clicked();
-            } else {
-                root.clicked();
-            }
+        open => {
+            root.clicked();
         }
-        pointer-event(e) => {
+        open-tab(front) => {
+            root.open-tab(front);
+        }
+        pointer(e) => {
             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                root.ctrl-press = e.modifiers.control;
                 root.pressed(self.absolute-position.x + self.mouse-x);
             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                 root.released(true);
             } else if (e.kind == PointerEventKind.cancel) {
                 root.released(false);
-            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
-                root.middle-clicked();
             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
                 root.right-clicked();
             }
@@ -1110,22 +1135,20 @@ component SettingRow inherits HorizontalLayout {
 component NtpTile inherits Rectangle {
     in property <LinkData> link;
     callback clicked;
-    callback middle-clicked;
+    callback open-tab(bool);
 
     width: 112px;
     height: 112px;
     border-radius: 12px;
     background: touch.has-hover ? Theme.row-hover : transparent;
 
-    touch := TouchArea {
+    touch := LinkArea {
         mouse-cursor: pointer;
-        clicked => {
+        open => {
             root.clicked();
         }
-        pointer-event(e) => {
-            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) {
-                root.middle-clicked();
-            }
+        open-tab(front) => {
+            root.open-tab(front);
         }
     }
 
@@ -1378,8 +1401,11 @@ export component AppWindow inherits Window {
     callback address-menu();
     callback navigate(string);
     callback open-url(string);
-    callback open-url-new-tab(string);
-    callback open-url-in-front(string);
+    // The url or folder, and whether the new tab comes to the front.
+    callback open-url-new-tab(string, bool);
+    callback open-folder-tabs(string, bool);
+    // -1 = the page before this one, 1 = the page after, 0 = this page again.
+    callback open-history-tab(int, bool);
     // A suggestion for an open tab was picked: that tab's id.
     callback switch-to-tab(int);
     callback go-back();
@@ -1861,27 +1887,39 @@ export component AppWindow inherits Window {
                     IconButton {
                         icon: Icons.back;
                         enabled: root.can-go-back;
+                        links: true;
                         clicked => {
                             root.go-back();
+                        }
+                        open-tab(front) => {
+                            root.open-history-tab(-1, front);
                         }
                     }
 
                     IconButton {
                         icon: Icons.forward;
                         enabled: root.can-go-forward;
+                        links: true;
                         clicked => {
                             root.go-forward();
+                        }
+                        open-tab(front) => {
+                            root.open-history-tab(1, front);
                         }
                     }
 
                     IconButton {
                         icon: root.loading ? Icons.close : Icons.reload;
+                        links: !root.loading;
                         clicked => {
                             if (root.loading) {
                                 root.stop();
                             } else {
                                 root.reload();
                             }
+                        }
+                        open-tab(front) => {
+                            root.open-history-tab(0, front);
                         }
                     }
 
@@ -2036,9 +2074,13 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    middle-clicked => {
-                                        if (!b.folder) {
-                                            root.open-url-new-tab(b.url);
+                                    open-tab(front) => {
+                                        if (!bookmarks-bar.dragging) {
+                                            if (b.folder) {
+                                                root.open-folder-tabs(b.url, front);
+                                            } else {
+                                                root.open-url-new-tab(b.url, front);
+                                            }
                                         }
                                     }
                                     right-clicked => {
@@ -2373,8 +2415,8 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.open-url(t.url);
                         }
-                        middle-clicked => {
-                            root.open-url-new-tab(t.url);
+                        open-tab(front) => {
+                            root.open-url-new-tab(t.url, front);
                         }
                     }
 
@@ -2428,8 +2470,8 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             root.open-url(b.url);
                                         }
-                                        middle-clicked => {
-                                            root.open-url-new-tab(b.url);
+                                        open-tab(front) => {
+                                            root.open-url-new-tab(b.url, front);
                                         }
                                         edit => {
                                             root.editing-bookmark = i;
@@ -2550,8 +2592,8 @@ export component AppWindow inherits Window {
                                     clicked => {
                                         root.open-url(h.url);
                                     }
-                                    middle-clicked => {
-                                        root.open-url-new-tab(h.url);
+                                    open-tab(front) => {
+                                        root.open-url-new-tab(h.url, front);
                                     }
                                     remove => {
                                         root.remove-history(h.url);
@@ -3341,7 +3383,7 @@ export component AppWindow inherits Window {
                                 PillButton {
                                     text: "贊助開發";
                                     clicked => {
-                                        root.open-url-in-front("https://linzeyan.github.io/zh-tw/support/");
+                                        root.open-url-new-tab("https://linzeyan.github.io/zh-tw/support/", true);
                                     }
                                 }
                             }
@@ -3568,8 +3610,8 @@ export component AppWindow inherits Window {
                     clicked => {
                         root.open-suggestion(s);
                     }
-                    middle-clicked => {
-                        root.open-url-new-tab(s.url);
+                    open-tab(front) => {
+                        root.open-url-new-tab(s.url, front);
                     }
                 }
             }

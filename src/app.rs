@@ -122,8 +122,12 @@ pub enum UiEvent {
     CloseTab(usize),
     Navigate(String),
     OpenUrl(String),
-    OpenUrlNewTab(String),
-    OpenUrlInFront(String),
+    /// The tab opens in front when the flag is set, here and in the two below.
+    OpenUrlNewTab(String, bool),
+    /// Every bookmark right inside a folder, each in a tab.
+    OpenFolderTabs(String, bool),
+    /// The page this many steps away in the tab's history; 0 is the page itself.
+    OpenHistoryTab(i32, bool),
     /// An open tab was picked from the address bar's suggestions.
     SwitchToTab(TabId),
     Back,
@@ -429,8 +433,14 @@ struct MenuIcons<'a> {
 }
 
 /// Menu items for bookmark-folder entries, subfolders as submenus, each with its icon like on the
-/// bookmarks bar. Item ids are bookmark index + 1.
-fn bookmark_menu_items(bookmarks: &Bookmarks, icons: &mut MenuIcons, entries: Vec<FolderEntry>) -> Vec<MenuItem> {
+/// bookmarks bar. Item ids are bookmark index + 1; after the last bookmark come the subfolders, in
+/// the order of their paths in `folders`.
+fn bookmark_menu_items(
+    bookmarks: &Bookmarks,
+    icons: &mut MenuIcons,
+    folders: &mut Vec<String>,
+    entries: Vec<FolderEntry>,
+) -> Vec<MenuItem> {
     entries
         .into_iter()
         .map(|entry| match entry {
@@ -439,11 +449,16 @@ fn bookmark_menu_items(bookmarks: &Bookmarks, icons: &mut MenuIcons, entries: Ve
                 let icon = icons.favicons.get(&b.url).and_then(|img| favicon::menu_icon(&img, icons.px));
                 MenuItem::entry(i as u32 + 1, b.title.replace('&', "&&")).with_icon(icon.or_else(|| icons.globe.clone()))
             }
-            FolderEntry::Folder(sub, name) => MenuItem::Submenu {
-                label: name.replace('&', "&&"),
-                items: bookmark_menu_items(bookmarks, icons, bookmarks.folder_entries(&sub)),
-                icon: icons.folder.clone(),
-            },
+            FolderEntry::Folder(sub, name) => {
+                let entries = bookmarks.folder_entries(&sub);
+                folders.push(sub);
+                MenuItem::Submenu {
+                    id: (bookmarks.items().len() + folders.len()) as u32,
+                    label: name.replace('&', "&&"),
+                    items: bookmark_menu_items(bookmarks, icons, folders, entries),
+                    icon: icons.folder.clone(),
+                }
+            }
         })
         .collect()
 }
@@ -484,8 +499,11 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_address_menu(|| ui_post(UiEvent::AddressMenu));
     ui.on_navigate(|text| ui_post(UiEvent::Navigate(text.into())));
     ui.on_open_url(|url| ui_post(UiEvent::OpenUrl(url.into())));
-    ui.on_open_url_new_tab(|url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
-    ui.on_open_url_in_front(|url| ui_post(UiEvent::OpenUrlInFront(url.into())));
+    ui.global::<Keys>().on_ctrl(win::ctrl_held);
+    ui.global::<Keys>().on_shift(win::shift_held);
+    ui.on_open_url_new_tab(|url, front| ui_post(UiEvent::OpenUrlNewTab(url.into(), front)));
+    ui.on_open_folder_tabs(|path, front| ui_post(UiEvent::OpenFolderTabs(path.into(), front)));
+    ui.on_open_history_tab(|offset, front| ui_post(UiEvent::OpenHistoryTab(offset, front)));
     ui.on_switch_to_tab(|id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
     ui.on_go_back(|| ui_post(UiEvent::Back));
     ui.on_go_forward(|| ui_post(UiEvent::Forward));
@@ -1057,8 +1075,8 @@ impl App {
             event,
             UiEvent::Navigate(_)
                 | UiEvent::OpenUrl(_)
-                | UiEvent::OpenUrlNewTab(_)
-                | UiEvent::OpenUrlInFront(_)
+                | UiEvent::OpenUrlNewTab(..)
+                | UiEvent::OpenFolderTabs(..)
                 | UiEvent::AddressEdited(_)
                 | UiEvent::HistorySearch(_)
                 | UiEvent::PasswordSearch(_)
@@ -1096,16 +1114,12 @@ impl App {
                 }
             }
             UiEvent::OpenUrl(url) => self.open_url(url),
-            UiEvent::OpenUrlNewTab(url) => {
-                let at = self.active + 1;
-                self.insert_tab(at, url, String::new(), None);
-                self.refresh_tabs();
-                self.refresh_status();
-            }
-            UiEvent::OpenUrlInFront(url) => {
-                let at = self.insert_tab(self.active + 1, url, String::new(), None);
-                self.activate(at);
-            }
+            UiEvent::OpenUrlNewTab(url, front) => self.open_in_tabs(vec![url], front),
+            UiEvent::OpenFolderTabs(path, front) => self.open_folder_in_tabs(&path, front),
+            UiEvent::OpenHistoryTab(0, front) => self.duplicate_tab(self.active, front),
+            UiEvent::OpenHistoryTab(offset, front) => self.with_active_view(|view| {
+                view.history_url(offset, move |url| post(Event::Ui(UiEvent::OpenUrlNewTab(url, front))));
+            }),
             UiEvent::SwitchToTab(id) => {
                 if let Some(idx) = self.index_of(id) {
                     self.activate(idx);
@@ -1380,6 +1394,41 @@ impl App {
         }
         self.session_dirty = true;
         at
+    }
+
+    /// Opens links picked in the active tab next to it, in order; those of a private tab stay
+    /// private. They load when first shown, so a background tab costs no memory.
+    fn open_in_tabs(&mut self, urls: Vec<String>, front: bool) {
+        let private = self.tabs.get(self.active).is_some_and(|t| t.private);
+        let first = self.active + 1;
+        let count = urls.len();
+        for (i, url) in urls.into_iter().enumerate() {
+            let at = self.insert_tab(first + i, url, String::new(), None);
+            self.tabs[at].private = private;
+        }
+        if front && count > 0 {
+            self.activate(first);
+        } else {
+            self.refresh_tabs();
+            self.refresh_status();
+        }
+    }
+
+    fn open_folder_in_tabs(&mut self, path: &str, front: bool) {
+        /// Chrome asks from this many on.
+        const ASK_FROM: usize = 15;
+        let urls: Vec<String> = self
+            .bookmarks
+            .folder_entries(path)
+            .into_iter()
+            .filter_map(|e| match e {
+                FolderEntry::Bookmark(i) => Some(self.bookmarks.items()[i].url.clone()),
+                FolderEntry::Folder(..) => None,
+            })
+            .collect();
+        if urls.len() < ASK_FROM || platform::confirm(&format!("要開啟這個資料夾裡的 {} 個書籤嗎？", urls.len())) {
+            self.open_in_tabs(urls, front);
+        }
     }
 
     fn index_of(&self, id: TabId) -> Option<usize> {
@@ -2059,18 +2108,20 @@ impl App {
     }
 
     fn on_new_window(&mut self, opener_idx: usize, req: NewWindowRequest) {
-        let opener = self.tabs[opener_idx].id;
+        let (opener, private) = (self.tabs[opener_idx].id, self.tabs[opener_idx].private);
         let lazy_url = !req.uri.is_empty() && req.uri != "about:blank";
         if req.background && lazy_url {
             // Ctrl/middle click: a discarded tab that loads when first opened. Costs no memory.
             req.complete_handled();
-            self.insert_tab(opener_idx + 1, req.uri, String::new(), Some(opener));
+            let idx = self.insert_tab(opener_idx + 1, req.uri, String::new(), Some(opener));
+            self.tabs[idx].private = private;
             self.refresh_all();
             return;
         }
         // window.open() without a URL: the opener fills the page in; show it as a web page anyway.
         let url = if req.uri.is_empty() { "about:blank".to_string() } else { req.uri.clone() };
         let idx = self.insert_tab(opener_idx + 1, url, String::new(), Some(opener));
+        self.tabs[idx].private = private;
         let id = self.tabs[idx].id;
         self.start_create_view(id, Some(req));
         self.activate(idx);
@@ -2859,7 +2910,7 @@ impl App {
         ];
         match platform::popup_menu(&menu) {
             1 => self.toggle_pin(idx),
-            2 => self.duplicate_tab(idx),
+            2 => self.duplicate_tab(idx, true),
             3 => {
                 if let Some(view) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
                     view.reload();
@@ -2906,7 +2957,7 @@ impl App {
         ];
         match platform::popup_menu(&menu) {
             1 => self.open_url(url),
-            2 => self.handle_ui(UiEvent::OpenUrlNewTab(url)),
+            2 => self.open_in_tabs(vec![url], false),
             3 => self.open_bookmark_editor(idx),
             4 => self.handle_ui(UiEvent::RemoveBookmark(idx)),
             5 => self.sort_bookmarks(""),
@@ -3050,15 +3101,21 @@ impl App {
             folder: favicon::menu_glyph(FOLDER_GLYPH, px),
             globe: favicon::menu_glyph(GLOBE_GLYPH, px),
         };
-        let menu = bookmark_menu_items(&self.bookmarks, &mut icons, entries);
-        let chosen = platform::popup_menu_below(&menu, (x * scale).round() as i32, (y * scale).round() as i32, right_aligned);
-        if let Some(b) = (chosen as usize).checked_sub(1).and_then(|i| self.bookmarks.items().get(i)) {
-            let url = b.url.clone();
-            if platform::ctrl_down() {
-                self.handle_ui(UiEvent::OpenUrlNewTab(url));
-            } else {
-                self.open_url(url);
+        let mut folders = Vec::new();
+        let menu = bookmark_menu_items(&self.bookmarks, &mut icons, &mut folders, entries);
+        let (chosen, tab) =
+            platform::popup_links_below(&menu, (x * scale).round() as i32, (y * scale).round() as i32, right_aligned);
+        let Some(chosen) = (chosen as usize).checked_sub(1) else { return };
+        let Some(b) = self.bookmarks.items().get(chosen) else {
+            if let (Some(path), Some(front)) = (folders.get(chosen - self.bookmarks.items().len()), tab) {
+                self.open_folder_in_tabs(path, front);
             }
+            return;
+        };
+        let url = b.url.clone();
+        match tab {
+            Some(front) => self.open_in_tabs(vec![url], front),
+            None => self.open_url(url),
         }
     }
 
@@ -3094,7 +3151,7 @@ impl App {
         self.activate(active);
     }
 
-    fn duplicate_tab(&mut self, idx: usize) {
+    fn duplicate_tab(&mut self, idx: usize, front: bool) {
         let Some(tab) = self.tabs.get(idx) else { return };
         let (url, title) = (tab.url.clone(), tab.title.clone());
         if url.is_empty() {
@@ -3104,7 +3161,12 @@ impl App {
         let at = idx + 1;
         let new_idx = self.insert_tab(at, url, title, None);
         self.tabs[new_idx].private = private;
-        self.activate(new_idx);
+        if front {
+            self.activate(new_idx);
+        } else {
+            self.refresh_tabs();
+            self.refresh_status();
+        }
     }
 
     fn move_tab(&mut self, from: usize, to: usize) {
