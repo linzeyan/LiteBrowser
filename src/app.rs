@@ -123,6 +123,7 @@ pub enum UiEvent {
     Navigate(String),
     OpenUrl(String),
     OpenUrlNewTab(String),
+    OpenUrlInFront(String),
     /// An open tab was picked from the address bar's suggestions.
     SwitchToTab(TabId),
     Back,
@@ -465,6 +466,7 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_navigate(|text| ui_post(UiEvent::Navigate(text.into())));
     ui.on_open_url(|url| ui_post(UiEvent::OpenUrl(url.into())));
     ui.on_open_url_new_tab(|url| ui_post(UiEvent::OpenUrlNewTab(url.into())));
+    ui.on_open_url_in_front(|url| ui_post(UiEvent::OpenUrlInFront(url.into())));
     ui.on_switch_to_tab(|id| ui_post(UiEvent::SwitchToTab(id.max(0) as TabId)));
     ui.on_go_back(|| ui_post(UiEvent::Back));
     ui.on_go_forward(|| ui_post(UiEvent::Forward));
@@ -1037,6 +1039,7 @@ impl App {
             UiEvent::Navigate(_)
                 | UiEvent::OpenUrl(_)
                 | UiEvent::OpenUrlNewTab(_)
+                | UiEvent::OpenUrlInFront(_)
                 | UiEvent::AddressEdited(_)
                 | UiEvent::HistorySearch(_)
                 | UiEvent::PasswordSearch(_)
@@ -1079,6 +1082,10 @@ impl App {
                 self.insert_tab(at, url, String::new(), None);
                 self.refresh_tabs();
                 self.refresh_status();
+            }
+            UiEvent::OpenUrlInFront(url) => {
+                let at = self.insert_tab(self.active + 1, url, String::new(), None);
+                self.activate(at);
             }
             UiEvent::SwitchToTab(id) => {
                 if let Some(idx) = self.index_of(id) {

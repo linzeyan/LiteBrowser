@@ -1370,6 +1370,7 @@ export component AppWindow inherits Window {
     callback navigate(string);
     callback open-url(string);
     callback open-url-new-tab(string);
+    callback open-url-in-front(string);
     // A suggestion for an open tab was picked: that tab's id.
     callback switch-to-tab(int);
     callback go-back();
@@ -3260,6 +3261,16 @@ export component AppWindow inherits Window {
                                 color: Theme.dim;
                                 font-size: 12px;
                                 horizontal-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                PillButton {
+                                    text: "贊助開發";
+                                    clicked => {
+                                        root.open-url-in-front("https://linzeyan.github.io/zh-tw/support/");
+                                    }
+                                }
                             }
                         }
                     }
