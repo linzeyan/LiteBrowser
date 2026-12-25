@@ -136,6 +136,7 @@ pub enum UiEvent {
     ShowPage(Page),
     RemoveBookmark(usize),
     SaveBookmark { index: usize, title: String, url: String, folder: String },
+    TabListMenu(f32, f32),
     BookmarkMenu(usize),
     /// A bookmarks-bar folder: its path and the chip's bottom-left corner, logical pixels.
     BookmarkFolderMenu(String, f32, f32),
@@ -447,6 +448,23 @@ fn bookmark_menu_items(bookmarks: &Bookmarks, icons: &mut MenuIcons, entries: Ve
         .collect()
 }
 
+/// A tab's line in a native menu: what its tab reads, cut short, since a menu grows as wide as its
+/// longest line. There "&" marks a shortcut letter and a tab character starts a second column.
+fn tab_menu_label(title: &str, url: &str, private: bool) -> String {
+    const MAX_CHARS: usize = 60;
+    let text = match (title.trim(), url.trim()) {
+        ("", "") if private => "無痕分頁",
+        ("", "") => "新分頁",
+        ("", url) => url,
+        (title, _) => title,
+    };
+    let mut label: String = text.chars().take(MAX_CHARS).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if text.chars().nth(MAX_CHARS).is_some() {
+        label.push('…');
+    }
+    label.replace('&', "&&")
+}
+
 fn wire_callbacks(ui: &AppWindow) {
     fn ui_post(event: UiEvent) {
         post(Event::Ui(event));
@@ -461,6 +479,7 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_close_tab(|i| ui_post(UiEvent::CloseTab(i.max(0) as usize)));
     ui.on_tab_context_menu(|i| ui_post(UiEvent::TabContextMenu(i.max(0) as usize)));
     ui.on_toggle_tab_mute(|i| ui_post(UiEvent::ToggleMute(i.max(0) as usize)));
+    ui.on_tab_list_menu(|x, y| ui_post(UiEvent::TabListMenu(x, y)));
     ui.on_main_menu(|x, y| ui_post(UiEvent::MainMenu(x, y)));
     ui.on_address_menu(|| ui_post(UiEvent::AddressMenu));
     ui.on_navigate(|text| ui_post(UiEvent::Navigate(text.into())));
@@ -1127,6 +1146,7 @@ impl App {
                 self.refresh_bookmarks();
                 self.refresh_toolbar();
             }
+            UiEvent::TabListMenu(x, y) => self.tab_list_menu(x, y),
             UiEvent::BookmarkMenu(i) => self.bookmark_menu(i),
             UiEvent::BookmarkFolderMenu(path, x, y) => self.bookmark_folder_menu(&path, x, y),
             UiEvent::BookmarkOverflowMenu(first, x, y) => self.bookmark_overflow_menu(first, x, y),
@@ -3042,6 +3062,29 @@ impl App {
         }
     }
 
+    /// The » button beside tabs that do not all fit lists every tab, the current one checked.
+    fn tab_list_menu(&mut self, x: f32, y: f32) {
+        let scale = self.ui.window().scale_factor();
+        let px = (16.0 * scale).round() as u32;
+        let globe = favicon::menu_glyph(GLOBE_GLYPH, px);
+        let menu: Vec<MenuItem> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| MenuItem::Entry {
+                id: i as u32 + 1,
+                label: tab_menu_label(&tab.title, &tab.url, tab.private),
+                checked: i == self.active,
+                enabled: true,
+                icon: if i == self.active { None } else { favicon::menu_icon(&tab.favicon, px).or_else(|| globe.clone()) },
+            })
+            .collect();
+        let chosen = platform::popup_menu_below(&menu, (x * scale).round() as i32, (y * scale).round() as i32, true);
+        if let Some(i) = (chosen as usize).checked_sub(1) {
+            self.activate(i);
+        }
+    }
+
     fn toggle_pin(&mut self, idx: usize) {
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.pinned = !tab.pinned;
@@ -3666,5 +3709,26 @@ impl App {
         self.pending_devtools_url = None;
         self.ui.set_devtools_open(false);
         self.layout_views();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_reads_the_same_in_the_menu_as_in_the_strip() {
+        assert_eq!(tab_menu_label("新聞", "https://a.example/", false), "新聞");
+        assert_eq!(tab_menu_label("", "https://a.example/", false), "https://a.example/");
+        assert_eq!(tab_menu_label("", "", false), "新分頁");
+        assert_eq!(tab_menu_label("", "", true), "無痕分頁");
+    }
+
+    #[test]
+    fn a_page_title_cannot_disturb_the_menu() {
+        assert_eq!(tab_menu_label("Q&A\tCtrl+W", "", false), "Q&&A Ctrl+W");
+        let long = tab_menu_label(&"字".repeat(5000), "", false);
+        assert_eq!(long.chars().count(), 61);
+        assert!(long.ends_with('…'));
     }
 }

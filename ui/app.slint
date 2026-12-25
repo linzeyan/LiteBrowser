@@ -297,10 +297,13 @@ component TabItem inherits Rectangle {
     callback close;
     callback context-menu;
     callback toggle-mute;
+    callback scrolled(length);
 
     property <bool> sound: root.tab.audible || root.tab.muted;
     // A compact tab has no room beside its icon, so the speaker takes the icon's place, as in Chrome.
     property <bool> sound-in-icon: root.compact && root.sound && !root.tab.loading;
+    // Too narrow for the icon and the close button both: the button stays, as in Chrome.
+    property <bool> close-only: root.closable && !root.compact && root.width < 58px;
     // Internal pages show their page's glyph instead of a site icon.
     property <string> page-icon: root.tab.page == Page.settings ? Icons.tune
         : root.tab.page == Page.extensions ? Icons.puzzle
@@ -373,17 +376,21 @@ component TabItem inherits Rectangle {
                 root.dragged(self.absolute-position.x + self.mouse-x);
             }
         }
+        scroll-event(e) => {
+            root.scrolled(e.delta-x != 0 ? e.delta-x : e.delta-y);
+            accept
+        }
     }
 
     HorizontalLayout {
-        padding-left: root.compact ? 0px : 8px;
-        padding-right: root.compact ? 0px : 6px;
+        padding-left: root.compact || root.close-only ? 0px : 8px;
+        padding-right: root.compact || root.close-only ? 0px : 6px;
         // Chrome centers tab contents a little above the middle of the body.
         padding-bottom: 2px;
         spacing: 8px;
-        alignment: root.compact ? LayoutAlignment.center : LayoutAlignment.stretch;
+        alignment: root.compact || root.close-only ? LayoutAlignment.center : LayoutAlignment.stretch;
 
-        Rectangle {
+        if !root.close-only: Rectangle {
             width: 16px;
             if root.tab.loading: Throbber {
                 y: (parent.height - self.height) / 2;
@@ -451,7 +458,7 @@ component TabItem inherits Rectangle {
             }
         }
 
-        if !root.compact: Rectangle {
+        if !root.compact && !root.close-only: Rectangle {
             horizontal-stretch: 1;
             // `overflow: clip` only stops eliding; the text itself spills unless the parent clips,
             // and a clipped title would otherwise claim its whole width as this box's minimum.
@@ -475,7 +482,7 @@ component TabItem inherits Rectangle {
         }
 
         // Chrome's audio indicator; clicking it mutes or unmutes the tab.
-        if root.sound && !root.compact: VerticalLayout {
+        if root.sound && !root.compact && !root.close-only: VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 20px;
@@ -1362,6 +1369,8 @@ export component AppWindow inherits Window {
     callback close-tab(int);
     callback tab-context-menu(int);
     callback toggle-tab-mute(int);
+    // The » button beside tabs that do not all fit: the right end of its bottom edge.
+    callback tab-list-menu(length, length);
     // The ⋮ button; its bottom-right corner in window coordinates, where the menu hangs from.
     callback main-menu(length, length);
     // Right-click on the omnibox; Rust shows a native edit menu (a Slint one would sink under
@@ -1426,7 +1435,6 @@ export component AppWindow inherits Window {
 
     public function end-tab-drag() {
         tab-strip.drag-index = -1;
-        tab-strip.drag-dx = 0;
     }
 
     public function focus-address() {
@@ -1635,6 +1643,10 @@ export component AppWindow inherits Window {
                         double-clicked => {
                             root.toggle-maximize-window();
                         }
+                        scroll-event(e) => {
+                            tab-strip.scroll-by(e.delta-x != 0 ? e.delta-x : e.delta-y);
+                            accept
+                        }
                     }
                 }
 
@@ -1643,9 +1655,36 @@ export component AppWindow inherits Window {
                 property <length> pin-w: 44px;
                 property <length> start: 5px;
                 // 138px of caption buttons plus room for the "+" button.
+                property <length> room: self.width - self.start - 186px;
                 property <length> normal-w: clamp(
-                    (self.width - self.start - 186px - root.pinned-count * self.pin-w) / max(1, root.tabs.length - root.pinned-count),
+                    (self.room - root.pinned-count * self.pin-w) / max(1, root.tabs.length - root.pinned-count),
                     48px, 238px);
+
+                // More tabs than fit even at the narrowest: the strip scrolls, and a » button that
+                // lists them all takes 30px of the room. The 7px are the last tab's foot.
+                property <length> tabs-end: self.tab-x(root.tabs.length);
+                property <bool> overflow: self.tabs-end > self.start + self.room + 1px;
+                property <length> view-end: self.start + self.room - (self.overflow ? 30px : 0px);
+                property <length> max-scroll: self.overflow ? self.tabs-end + 7px - self.view-end : 0px;
+                property <length> scroll;
+                property <length> offset: clamp(self.scroll, 0px, self.max-scroll);
+                property <int> active-tab: root.active-tab;
+                changed active-tab => { self.reveal-active(); }
+                changed overflow => { self.reveal-active(); }
+                changed width => { self.reveal-active(); }
+                changed drag-index => { self.reveal-active(); }
+
+                function scroll-by(delta: length) {
+                    self.scroll = clamp(self.offset - 2 * delta, 0px, self.max-scroll);
+                }
+                // Not while a tab is held: it would slide away from under the pointer.
+                function reveal-active() {
+                    if (self.drag-index < 0) {
+                        self.scroll = clamp(self.offset,
+                            self.tab-x(root.active-tab) + self.tab-w(root.active-tab) + 7px - self.view-end,
+                            self.tab-x(root.active-tab) - self.start);
+                    }
+                }
                 property <int> hover-index: -1;
 
                 function tab-x(i: int) -> length {
@@ -1663,7 +1702,9 @@ export component AppWindow inherits Window {
                 // calls end-tab-drag(), so the new order and the drop show in the same frame.
                 property <int> drag-index: -1;
                 property <length> drag-start;
-                property <length> drag-dx;
+                property <length> drag-px;
+                property <length> drag-offset;
+                property <length> drag-dx: self.drag-index < 0 ? 0px : self.drag-px - self.drag-start + self.offset - self.drag-offset;
                 // A few pixels of slack, so a click that wobbles stays a click.
                 property <bool> dragging: self.drag-index >= 0 && Math.abs(self.drag-dx) > 6px;
                 property <int> group-first: self.drag-index < root.pinned-count ? 0 : root.pinned-count;
@@ -1686,55 +1727,87 @@ export component AppWindow inherits Window {
                     return self.tab-x(i);
                 }
 
-                for t[i] in root.tabs: TabItem {
-                    x: tab-strip.slot-x(i) + 3px;
-                    z: i == tab-strip.drag-index ? 1 : 0;
+                // Held against either end, a dragged tab scrolls the strip on.
+                property <int> drag-edge: !self.dragging ? 0 : self.drag-px < 24px ? -1 : self.drag-px > self.view-end - 24px ? 1 : 0;
+                Timer {
+                    interval: 16ms;
+                    running: tab-strip.overflow && tab-strip.drag-edge != 0;
+                    triggered => {
+                        tab-strip.scroll = clamp(tab-strip.offset + tab-strip.drag-edge * 8px, 0px, tab-strip.max-scroll);
+                    }
+                }
+
+                Rectangle {
+                    x: 0px;
+                    width: tab-strip.overflow ? tab-strip.view-end : parent.width;
+                    height: parent.height;
+                    clip: true;
+
+                    for t[i] in root.tabs: TabItem {
+                        x: tab-strip.slot-x(i) + 3px - tab-strip.offset;
+                        z: i == tab-strip.drag-index ? 1 : 0;
+                        y: 6px;
+                        width: tab-strip.tab-w(i) - 6px;
+                        height: parent.height - 6px;
+                        tab: t;
+                        active: i == root.active-tab;
+                        compact: t.pinned || (tab-strip.normal-w < 56px && i != root.active-tab);
+                        closable: i == root.active-tab || tab-strip.normal-w >= 96px;
+                        separator: i != root.active-tab && i + 1 != root.active-tab && i != tab-strip.hover-index && i + 1 != tab-strip.hover-index;
+                        changed hovered => {
+                            if (self.hovered) {
+                                tab-strip.hover-index = i;
+                            } else if (tab-strip.hover-index == i) {
+                                tab-strip.hover-index = -1;
+                            }
+                        }
+                        pressed(px) => {
+                            tab-strip.drag-index = i;
+                            tab-strip.drag-start = px;
+                            tab-strip.drag-px = px;
+                            tab-strip.drag-offset = tab-strip.offset;
+                            root.select-tab(i);
+                        }
+                        dragged(px) => {
+                            if (tab-strip.drag-index == i) {
+                                tab-strip.drag-px = px;
+                            }
+                        }
+                        released(commit) => {
+                            if (commit && tab-strip.dragging && tab-strip.drop-index != i) {
+                                root.move-tab(i, tab-strip.drop-index);
+                            } else {
+                                root.end-tab-drag();
+                            }
+                        }
+                        close => {
+                            root.close-tab(i);
+                        }
+                        context-menu => {
+                            root.tab-context-menu(i);
+                        }
+                        toggle-mute => {
+                            root.toggle-tab-mute(i);
+                        }
+                        scrolled(delta) => {
+                            tab-strip.scroll-by(delta);
+                        }
+                    }
+                }
+
+                if tab-strip.overflow: IconButton {
+                    x: tab-strip.view-end + 2px;
                     y: 6px;
-                    width: tab-strip.tab-w(i) - 6px;
-                    height: parent.height - 6px;
-                    tab: t;
-                    active: i == root.active-tab;
-                    compact: t.pinned || (tab-strip.normal-w < 56px && i != root.active-tab);
-                    closable: i == root.active-tab || tab-strip.normal-w >= 96px;
-                    separator: i != root.active-tab && i + 1 != root.active-tab && i != tab-strip.hover-index && i + 1 != tab-strip.hover-index;
-                    changed hovered => {
-                        if (self.hovered) {
-                            tab-strip.hover-index = i;
-                        } else if (tab-strip.hover-index == i) {
-                            tab-strip.hover-index = -1;
-                        }
-                    }
-                    pressed(px) => {
-                        tab-strip.drag-index = i;
-                        tab-strip.drag-start = px;
-                        tab-strip.drag-dx = 0;
-                        root.select-tab(i);
-                    }
-                    dragged(px) => {
-                        if (tab-strip.drag-index == i) {
-                            tab-strip.drag-dx = px - tab-strip.drag-start;
-                        }
-                    }
-                    released(commit) => {
-                        if (commit && tab-strip.dragging && tab-strip.drop-index != i) {
-                            root.move-tab(i, tab-strip.drop-index);
-                        } else {
-                            root.end-tab-drag();
-                        }
-                    }
-                    close => {
-                        root.close-tab(i);
-                    }
-                    context-menu => {
-                        root.tab-context-menu(i);
-                    }
-                    toggle-mute => {
-                        root.toggle-tab-mute(i);
+                    size: 28px;
+                    icon-size: 16px;
+                    icon: Icons.chevrons;
+                    clicked => {
+                        root.tab-list-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height);
                     }
                 }
 
                 IconButton {
-                    x: min(tab-strip.tab-x(root.tabs.length) + 3px, parent.width - caption-buttons.width - self.width - 8px);
+                    x: min(tab-strip.tabs-end + 3px, parent.width - caption-buttons.width - self.width - 8px);
                     y: 6px;
                     size: 28px;
                     icon: Icons.plus;
